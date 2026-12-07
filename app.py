@@ -57,6 +57,7 @@ button[data-testid="stBaseButton-primary"] p { color:#0B0B0D; }
 button[data-testid="stBaseButton-secondary"], div[data-testid="stButton"] button[kind="secondary"] { background:transparent; border:1px solid #2C2C33; color:#FFFFFF; }
 button[data-testid="stBaseButton-secondary"]:hover { border-color:#FFC629; color:#FFC629; }
 [data-testid="stCaptionContainer"] { color:#A9A9B3; }
+div[data-testid="stButton"] button:disabled { opacity:.4; cursor:not-allowed; }
 
 /* results */
 .hero { display:grid; grid-template-columns: 1.6fr 1fr; gap:18px; margin: 6px 0 22px 0; }
@@ -122,6 +123,11 @@ button[data-testid="stBaseButton-secondary"]:hover { border-color:#FFC629; color
 .gcard .gnums b { font-family:'Bricolage Grotesque','Segoe UI',system-ui,sans-serif; font-size:1.3rem; color:#FFFFFF; }
 .gcard .gnote { color:#A9A9B3; font-size:.85rem; margin-top:8px; line-height:1.4; }
 .gcard .gnote b { color:#FFFFFF; }
+.choice { background:#16161A; border:1px solid #2C2C33; border-radius:4px; padding:26px 26px 22px 26px; min-height:230px; }
+.choice.first { border:2px solid #FFC629; }
+.choice h3 { font-size:1.7rem; margin:0 0 8px 0; color:#FFFFFF; }
+.choice p { color:#A9A9B3; margin:0 0 12px 0; line-height:1.5; }
+.choice ul { margin:0; padding-left:1.1rem; color:#FFFFFF; line-height:1.7; }
 .foot { color:#A9A9B3; font-size:.85rem; margin-top: 30px; max-width: 80ch; }
 @media (max-width: 900px) { .cards { grid-template-columns: 1fr !important; } .hero { grid-template-columns: 1fr; } .fix { grid-template-columns: 1fr; } }
 </style>
@@ -186,7 +192,7 @@ DEFAULT_ANS = dict(
 
 if "ans" not in st.session_state:
     st.session_state.ans = dict(DEFAULT_ANS)
-    st.session_state.step = 1
+    st.session_state.step = 0
     st.session_state.rates_pct = {k: v * 100 for k, v in DEFAULT_RATES.items()}
 ans = st.session_state.ans
 
@@ -211,7 +217,7 @@ def get_store():
     if logged_in():
         email = getattr(st.user, "email", None) or getattr(st.user, "sub", None) or "unknown"
         return SqliteStore(user_key(str(email)))
-    if not AUTH_ON:
+    if not AUTH_ON or st.session_state.get("mode") == "guest":
         return GuestStore()
     return None
 
@@ -241,6 +247,8 @@ def header(step: int):
         '<span class="tag">Where could your money go? Real market history, plain English.</span></div>',
         unsafe_allow_html=True,
     )
+    if step == 0:
+        return
     account_bar()
     labels, cur = (STEPS, step) if step <= 4 else (PAGES, step - 4)
     cells = []
@@ -248,6 +256,34 @@ def header(step: int):
         cls = "done" if i < cur else "now" if i == cur else ""
         cells.append(f'<div class="s {cls}"><div class="sq">{i}</div><div class="lab">{label}</div></div>')
     st.markdown(f'<div class="steps">{"".join(cells)}</div>', unsafe_allow_html=True)
+
+
+# --------------------------------------------------------------------------- menu
+def page_start():
+    st.markdown('<div class="q-title" style="margin-top:28px;">How do you want to start?</div>'
+                '<div class="q-sub">You can plan a goal either way. An account just lets you keep your goals and track your progress.</div>',
+                unsafe_allow_html=True)
+    left, right = st.columns(2, gap="large")
+    with left:
+        st.markdown(
+            '<div class="choice"><h3>Continue as guest</h3>'
+            '<p>Jump straight in. No sign-up.</p>'
+            '<ul><li>Plan goals and see your top picks</li><li>Save goals while this tab stays open</li>'
+            '<li>Goals are gone when you close the tab</li></ul></div>', unsafe_allow_html=True)
+        if st.button("Continue as guest", key="start_guest"):
+            st.session_state.mode = "guest"
+            go(1)
+    with right:
+        st.markdown(
+            '<div class="choice first"><h3>Sign in with Google</h3>'
+            '<p>Your own account, no new password to remember.</p>'
+            '<ul><li>Everything in guest mode</li><li>Goals saved to your account</li>'
+            '<li>Track progress with a bar and come back any time</li></ul></div>', unsafe_allow_html=True)
+        st.button("Sign in with Google", key="start_google", type="primary", on_click=st.login, disabled=not AUTH_ON)
+        if not AUTH_ON:
+            st.caption("Google sign-in isn't set up on this server yet. See .streamlit/secrets.toml.example.")
+    st.markdown('<div class="foot">Steady is a learning tool, not financial advice. We only save your goals, and your email is stored as a scrambled code.</div>',
+                unsafe_allow_html=True)
 
 
 # ------------------------------------------------------------------------ wizard
@@ -832,9 +868,13 @@ def page_goals():
 
 
 # -------------------------------------------------------------------------- main
+if st.session_state.step == 0 and logged_in():
+    st.session_state.step = 1
 step = st.session_state.step
 header(step)
-if step == 1:
+if step == 0:
+    page_start()
+elif step == 1:
     step_goal()
 elif step == 2:
     step_time()
