@@ -18,8 +18,9 @@ import pandas as pd
 
 DATA_DIR = Path(__file__).parent / "data"
 
-# Rough starting assumptions. The first four are placeholders to be checked against your
-# bank. Inflation and the policy rate follow Bank of Mongolia releases (Aug-Sep 2026).
+# Starting assumptions. Term deposit = Bank of Mongolia average tugrik deposit rate (Oct 2026).
+# Savings account and bonds are placeholders to check with your bank. Inflation is the Bank of
+# Mongolia's August 2026 figure.
 DEFAULT_RATES = {
     "savings": 0.07,    # flexible savings account (placeholder)
     "term": 0.12,       # 1-year term deposit (placeholder)
@@ -48,30 +49,58 @@ class Series:
 
 
 def _read_level(path: Path) -> pd.Series:
+    """Month-end values from a 'date,<value>' file."""
     df = pd.read_csv(path)
     df.columns = [c.strip().lower().replace(" ", "_") for c in df.columns]
-    date_col = "date"
-    val_col = next(c for c in ("level", "adj_close", "close", "price") if c in df.columns)
-    df[date_col] = pd.to_datetime(df[date_col])
-    s = df.set_index(date_col)[val_col].astype(float).sort_index()
-    return s.resample("ME").last().dropna()
+    val_col = next((c for c in ("level", "close", "price", "rate_pct", "mnt_per_usd") if c in df.columns), df.columns[1])
+    s = pd.Series(df[val_col].astype(float).values, index=pd.to_datetime(df[df.columns[0]]))
+    return s.sort_index().resample("ME").last().dropna()
+
+
+def _to_mnt(level_usd: pd.Series, fx: pd.Series) -> pd.Series:
+    """Dollar index -> tugrik terms. Before the exchange-rate data starts (2016) we have no
+    rate, so those months stay in dollars (a conservative choice: the tugrik fell a lot)."""
+    r_usd = level_usd.pct_change()
+    r_fx = fx.pct_change().reindex(level_usd.index).fillna(0.0)
+    r = ((1 + r_usd) * (1 + r_fx) - 1).dropna()
+    return pd.concat([pd.Series([100.0], index=[level_usd.index[0]]), (1 + r).cumprod() * 100])
+
+
+def load_rates() -> dict[str, pd.Series]:
+    """Bank of Mongolia average deposit rates in percent, monthly (tugrik and foreign currency)."""
+    return {
+        "mnt": _read_level(DATA_DIR / "deposit_rate_mnt_monthly.csv"),
+        "fx": _read_level(DATA_DIR / "deposit_rate_fx_monthly.csv"),
+    }
 
 
 def load_series() -> dict[str, Series]:
+    fx = _read_level(DATA_DIR / "usd_mnt_monthly.csv")
+    dep = load_rates()
     out: dict[str, Series] = {}
     out["mse"] = Series(
         "MSE Top 20", _read_level(DATA_DIR / "mse_top20_monthly.csv"), "MNT",
-        "Mongolian Stock Exchange, 20 biggest companies. Prices only, daily data from Dec 2016.",
+        "Mongolian Stock Exchange, 20 biggest companies. Monthly prices only, from Jan 2017.",
     )
-    real = DATA_DIR / "sp500_real_index.csv"
-    if real.exists():
-        out["sp"] = Series("S&P 500", _read_level(real), "USD", "Real index file.")
-    else:
-        out["sp"] = Series(
-            "S&P 500 (rebuilt)", _read_level(DATA_DIR / "sp500_monthly.csv"), "USD",
-            "Rebuilt from ~500 stocks that are in the index today. Looks better than the real "
-            "index did, because companies that dropped out are missing.",
-        )
+    out["sp"] = Series(
+        "S&P 500", _to_mnt(_read_level(DATA_DIR / "sp500_real_index.csv"), fx), "MNT",
+        "The real S&P 500 index from Aug 2000, price only (no dividends, so it slightly understates the return). "
+        "Converted to tugrik with past exchange rates from 2016; earlier years are in dollars.",
+    )
+    out["gold"] = Series(
+        "Gold", _to_mnt(_read_level(DATA_DIR / "gold_usd_monthly.csv"), fx), "MNT",
+        "COMEX gold futures in US dollars per ounce from Aug 2000, converted to tugrik from 2016; earlier years are in dollars.",
+    )
+    # dollar savings account: the bank's dollar deposit rate plus the move in USD/MNT
+    r_dep = (1 + dep["fx"] / 100) ** (1 / 12) - 1
+    r_fx = fx.pct_change().reindex(r_dep.index).fillna(0.0)
+    r = ((1 + r_dep) * (1 + r_fx) - 1).iloc[1:]
+    usd_level = pd.concat([pd.Series([100.0], index=[r_dep.index[0]]), (1 + r).cumprod() * 100])
+    out["usd_dep"] = Series(
+        "Dollar savings", usd_level, "MNT",
+        "A US dollar bank deposit: the bank's average dollar deposit rate (about 4%) plus how the dollar moved against the tugrik. "
+        "Exchange rates are only available from 2016.",
+    )
     return out
 
 
@@ -180,9 +209,19 @@ PRODUCTS: list[Product] = [
         needs_bonds=True,
     ),
     Product(
+        "usd", "Dollar savings account", 2, 1.0, "history",
+        "You keep your money in US dollars at the bank. The interest is low (about 4%), but you also gain when the dollar gets stronger against the tugrik.",
+        "Most of the past gain came from the tugrik getting weaker, which may not continue. If the tugrik strengthens, you lose.",
+    ),
+    Product(
         "mix", "Balanced mix", 3, 3.0, "history",
         "Mostly safe stuff (bonds and deposits, 60%) with some stocks (40%) for extra growth. Smaller ups and downs than all stocks.",
         "Still falls in bad years. Give it at least 3 years.",
+    ),
+    Product(
+        "gold", "Gold", 3, 3.0, "history",
+        "People buy gold as a store of value, especially when prices rise or markets get nervous. It pays no interest, so you only gain if the price goes up.",
+        "Can swing 20% or more in a year and can go sideways for years. Also moves with the dollar rate.",
     ),
     Product(
         "mse", "Mongolian stocks (MSE Top 20)", 4, 3.0, "history",
@@ -192,7 +231,7 @@ PRODUCTS: list[Product] = [
     Product(
         "sp", "US stocks (S&P 500)", 4, 3.0, "history",
         "A slice of roughly 500 of the biggest US companies. The classic long-term choice for beginners.",
-        "Priced in US dollars, so the tugrik exchange rate also moves your result. Fell almost 50% in 2008-09.",
+        "Priced in US dollars, so the tugrik exchange rate also moves your result. Part of the past gain came from the tugrik getting weaker, which may not repeat. Fell more than 50% in 2008-09.",
     ),
 ]
 
@@ -244,6 +283,9 @@ class Outcome:
     reaches_goal: bool = False
 
 
+HISTORY_SERIES = {"mse": "mse", "sp": "sp", "gold": "gold", "usd": "usd_dep"}
+
+
 def evaluate(
     p: Product, goal: float, start: float, monthly: float, months: int,
     rates: dict, series: dict[str, Series],
@@ -254,10 +296,8 @@ def evaluate(
         fin = path[-1]
         return Outcome(p, r, fin, fin, fin, 1.0 if fin >= goal else 0.0, path, path, path,
                        None, 1, fin, fin >= goal)
-    if p.key == "mse":
-        rets = series["mse"].monthly_returns
-    elif p.key == "sp":
-        rets = series["sp"].monthly_returns
+    if p.key in HISTORY_SERIES:
+        rets = series[HISTORY_SERIES[p.key]].monthly_returns
     else:  # balanced mix: 60% safe (term deposit rate), 40% S&P, rebalanced monthly
         safe_m = _monthly(rates["term"])
         rets = 0.6 * safe_m + 0.4 * series["sp"].monthly_returns

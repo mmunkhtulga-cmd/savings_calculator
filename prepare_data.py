@@ -1,31 +1,34 @@
-"""Turn the raw datasets into small monthly files the app can load fast.
+"""Turn the raw datasets into small monthly files the app loads.
 
-Run once:  python prepare_data.py MNE_Top_20_Historical_Data__1_.csv s_p500.zip
+Run once (adjust paths):
+  python prepare_data.py MNE_Top_20_Historical_Data_new.csv gold_usd.zip exhange_rates.xlsx \
+      mongolbank-deposit-rate-mnt-monthly-en.csv mongolbank-deposit-rate-fx-monthly-en.csv
 
-Outputs in ./data:
-  - mse_top20_monthly.csv   month-end MSE Top 20 level (MNT index points)
-  - sp500_monthly.csv       S&P 500 PROXY, month-end level (start = 100, USD)
+Outputs in ./data (all month-end):
+  mse_top20_monthly.csv        MSE Top 20 index level (MNT)
+  sp500_real_index.csv         real S&P 500 price index (USD), from gold_usd.zip -> gold_drivers_daily.csv
+  gold_usd_monthly.csv         COMEX gold, USD per ounce (gold_macro_monthly.csv)
+  usd_mnt_monthly.csv          tugrik per US dollar, National Statistics Office
+  deposit_rate_mnt_monthly.csv Bank of Mongolia average tugrik deposit rate (%)
+  deposit_rate_fx_monthly.csv  Bank of Mongolia average foreign-currency deposit rate (%)
 
-About the S&P 500 proxy
------------------------
-The raw file has ~500 individual stocks, not the index itself. We rebuild an index by
-weighting each stock by its prior-month dollar volume (price x volume, a stand-in for
-market cap), and a stock only counts from the month after it joined the S&P 500.
-Stocks that LEFT the index are not in the file, so past returns look better than the
-real index did (survivorship bias). For a final version, drop a real index file
-(e.g. ^GSPC monthly from Yahoo Finance) into data/sp500_real_index.csv and the app
-will use that instead.
+The S&P 500 is price only (no dividends), so it slightly understates the total return.
 """
-import sys, zipfile
-import numpy as np
+import sys
+import zipfile
+
 import pandas as pd
 
-MSE_CSV = sys.argv[1] if len(sys.argv) > 1 else "MNE_Top_20_Historical_Data__1_.csv"
-SP_ZIP = sys.argv[2] if len(sys.argv) > 2 else "s_p500.zip"
+A = sys.argv[1:]
+MSE_CSV = A[0] if len(A) > 0 else "MNE_Top_20_Historical_Data_new.csv"
+GOLD_ZIP = A[1] if len(A) > 1 else "gold_usd.zip"
+FX_XLSX = A[2] if len(A) > 2 else "exhange_rates.xlsx"
+DEP_MNT = A[3] if len(A) > 3 else "mongolbank-deposit-rate-mnt-monthly-en.csv"
+DEP_FX = A[4] if len(A) > 4 else "mongolbank-deposit-rate-fx-monthly-en.csv"
 
 
 def month_end_series(daily: pd.Series) -> pd.Series:
-    """Last price of each month, dropping a month that is still in progress."""
+    """Last value of each month, dropping a month that is still in progress."""
     m = daily.resample("ME").last().dropna()
     last_day = daily.index.max()
     if last_day < last_day + pd.offsets.MonthEnd(0) - pd.Timedelta(days=4):
@@ -33,43 +36,40 @@ def month_end_series(daily: pd.Series) -> pd.Series:
     return m
 
 
-# ---- MSE Top 20 ------------------------------------------------------------
+def save(s: pd.Series, name: str, label: str = "level"):
+    s = s.rename(label)
+    s.to_csv(f"data/{name}", index_label="date")
+    print(f"{name:32s} {s.index.min():%Y-%m} -> {s.index.max():%Y-%m}  {len(s)} rows")
+
+
+# MSE Top 20 (Investing.com export, monthly rows dated the 1st; also works with daily rows)
 mse = pd.read_csv(MSE_CSV, encoding="utf-8-sig")
 mse["Date"] = pd.to_datetime(mse["Date"], format="%m/%d/%Y")
 mse["Price"] = mse["Price"].astype(str).str.replace(",", "").astype(float)
-mse = mse.sort_values("Date").set_index("Date")["Price"]
-mse_m = month_end_series(mse).rename("level")
-mse_m.to_csv("data/mse_top20_monthly.csv", index_label="date")
-print("MSE:", mse_m.index.min().date(), "->", mse_m.index.max().date(), len(mse_m), "months")
+save(month_end_series(mse.sort_values("Date").set_index("Date")["Price"]), "mse_top20_monthly.csv")
 
-# ---- S&P 500 proxy -----------------------------------------------------------
-with zipfile.ZipFile(SP_ZIP) as z:
-    with z.open("sp500_stocks.csv") as f:
-        st = pd.read_csv(f, usecols=["date", "close", "volume", "symbol"], parse_dates=["date"])
-    with z.open("sp500_companies.csv") as f:
-        co = pd.read_csv(f, parse_dates=["date_added"])
+# S&P 500 index and gold, from the gold dataset zip
+with zipfile.ZipFile(GOLD_ZIP) as z:
+    with z.open("gold_drivers_daily.csv") as f:
+        d = pd.read_csv(f, usecols=["date", "sp500_close"], parse_dates=["date"])
+    with z.open("gold_macro_monthly.csv") as f:
+        g = pd.read_csv(f, usecols=["month", "gold_close"])
+sp = d.dropna().set_index("date")["sp500_close"]
+save(month_end_series(sp), "sp500_real_index.csv")
+g["month"] = pd.to_datetime(g["month"]) + pd.offsets.MonthEnd(0)
+save(g.dropna().set_index("month")["gold_close"], "gold_usd_monthly.csv")
 
-st = st.dropna(subset=["close"])
-st["dollar_vol"] = st["close"] * st["volume"]
-last_day = st["date"].max()
-px = st.pivot_table(index="date", columns="symbol", values="close").resample("ME").last()
-dv = st.pivot_table(index="date", columns="symbol", values="dollar_vol").resample("ME").mean()
-if last_day < last_day + pd.offsets.MonthEnd(0) - pd.Timedelta(days=4):
-    px, dv = px.iloc[:-1], dv.iloc[:-1]
+# Exchange rate: NSO table, row of months then a USD row, newest month first
+raw = pd.read_excel(FX_XLSX, header=None)
+months = raw.iloc[2, 1:]
+usd_row = raw[raw.iloc[:, 0].astype(str).str.strip() == "USD"].iloc[0, 1:]
+fx = pd.Series(usd_row.astype(float).values, index=pd.to_datetime(months.astype(str)) + pd.offsets.MonthEnd(0))
+save(fx.sort_index().dropna(), "usd_mnt_monthly.csv", "mnt_per_usd")
 
-rets = px.pct_change(fill_method=None)
-added = co.set_index("symbol")["date_added"]
-member = pd.DataFrame(True, index=rets.index, columns=rets.columns)
-for sym in rets.columns:
-    d = added.get(sym)
-    if pd.notna(d):
-        member.loc[member.index <= d, sym] = False
-
-r = rets.where(member)
-w = dv.shift(1).where(member)
-basket_ret = ((r * w).sum(axis=1) / w.where(r.notna()).sum(axis=1)).dropna()
-level = (1 + basket_ret).cumprod() * 100
-level = pd.concat([pd.Series([100.0], index=[px.index[0]]), level]).rename("level")
-level.to_csv("data/sp500_monthly.csv", index_label="date")
-print("S&P proxy:", level.index.min().date(), "->", level.index.max().date(), len(level), "months,",
-      px.shape[1], "stocks")
+# Deposit rates (quarterly early on, monthly later), filled forward to every month
+for path, out in ((DEP_MNT, "deposit_rate_mnt_monthly.csv"), (DEP_FX, "deposit_rate_fx_monthly.csv")):
+    r = pd.read_csv(path)
+    s = pd.Series(r.iloc[:, 1].astype(float).values, index=pd.to_datetime(r.iloc[:, 0].astype(str))).sort_index()
+    s.index = s.index + pd.offsets.MonthEnd(0)
+    s = s.resample("ME").last().ffill()
+    save(s, out, "rate_pct")
