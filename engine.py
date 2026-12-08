@@ -28,6 +28,8 @@ DEFAULT_RATES = {
     "inflation": 0.125,  # annual inflation, Aug 2026 (Bank of Mongolia)
 }
 
+SP_DIVIDEND = 0.015  # assumed yearly S&P 500 dividend (the data is price only)
+INVEST_KEYS = {"sp", "mse", "gold", "mix"}  # everything else is in the savings guide
 MIN_WINDOWS = 24  # need at least this many "what if I started then" runs
 
 
@@ -82,9 +84,11 @@ def load_series() -> dict[str, Series]:
         "MSE Top 20", _read_level(DATA_DIR / "mse_top20_monthly.csv"), "MNT",
         "Mongolian Stock Exchange, 20 biggest companies. Monthly prices only, from Jan 2017.",
     )
+    sp = _to_mnt(_read_level(DATA_DIR / "sp500_real_index.csv"), fx)
+    sp = sp * (1 + _monthly(SP_DIVIDEND)) ** np.arange(len(sp))
     out["sp"] = Series(
-        "S&P 500", _to_mnt(_read_level(DATA_DIR / "sp500_real_index.csv"), fx), "MNT",
-        "The real S&P 500 index from Aug 2000, price only (no dividends, so it slightly understates the return). "
+        "S&P 500", sp, "MNT",
+        f"The real S&P 500 index from Aug 2000, plus an assumed {SP_DIVIDEND:.1%} a year in dividends (before tax and fees). "
         "Converted to tugrik with past exchange rates from 2016; earlier years are in dollars.",
     )
     out["gold"] = Series(
@@ -253,13 +257,15 @@ def max_risk_allowed(years: float, money_type: str) -> int:
     return cap
 
 
-def eligibility(p: Product, years: float, money_type: str, include_bonds: bool) -> tuple[bool, str]:
+def eligibility(p: Product, years: float, money_type: str, include_bonds: bool, guide: str) -> tuple[bool, str]:
+    if (p.key in INVEST_KEYS) != (guide == "invest"):
+        return False, f"Shown in the {'Investing' if p.key in INVEST_KEYS else 'Savings'} guide."
     if p.needs_bonds and not include_bonds:
         return False, "You switched bonds off."
     if years < p.min_years:
         need = f"{p.min_years:g} year" + ("s" if p.min_years != 1 else "")
         return False, f"Needs at least {need}. Too short for this one."
-    if p.risk > max_risk_allowed(years, money_type):
+    if guide == "savings" and p.risk > max_risk_allowed(years, money_type):
         if money_type == "need":
             return False, "Too bumpy for money you need on a fixed date."
         return False, "Too bumpy for this time frame."
@@ -338,32 +344,17 @@ def history_stats(s: Series) -> dict:
     }
 
 
-def choose_top3(outcomes: list[Outcome], money_type: str, years: float) -> list[tuple[str, Outcome]]:
-    """Pick up to three cards, each with a role label.
+def choose_picks(outcomes: list[Outcome], guide: str) -> list[tuple[str, Outcome]]:
+    """Cards for one guide, each with a role label.
 
-    Money you need on a date: the three lowest-risk options that get you there.
-    Spare money for 3+ years: one safe, one balanced, one growth pick, so you can see the trade.
+    Investing: every option, lower risk first, so stocks are always visible.
+    Savings: the top three from rank().
     """
-    ranked = rank(outcomes)
-    if not ranked:
-        return []
-    if money_type == "need" or years < 3 or len(ranked) < 3:
-        labels = ["Best fit", "Also works", "Another way"]
-        return list(zip(labels, ranked[:3]))
-    safest = ranked[0]
-    rest = [o for o in outcomes if o is not safest and o.chance >= 0.4]
-    if not rest:
-        rest = [o for o in outcomes if o is not safest]
-    # prefer growth picks backed by plenty of history (a short, hot streak can flatter a result)
-    solid = [o for o in rest if o.product.kind == "fixed" or o.runs >= 60] or rest
-    growth = max(solid, key=lambda o: o.final_typ)
-    if growth.product.risk <= safest.product.risk:
-        return list(zip(["Best fit", "Also works", "Another way"], ranked[:3]))
-    middle_pool = [o for o in outcomes if o is not safest and o is not growth]
-    target = (safest.product.risk + growth.product.risk) / 2
-    middle = min(middle_pool, key=lambda o: (abs(o.product.risk - target), -o.final_typ)) if middle_pool else None
-    picks = [("Safest fit", safest)]
-    if middle:
-        picks.append(("Balanced fit", middle))
-    picks.append(("Growth fit", growth))
-    return picks
+    if guide == "invest":
+        ordered = sorted(outcomes, key=lambda o: (o.product.risk, -o.final_typ))
+        return [("Lower risk" if o.product.risk <= 3 else "Higher risk", o) for o in ordered]
+    ranked = rank(outcomes)[:3]
+    labels = ["Best fit", "Also works", "Another way"]
+    if ranked and ranked[0].chance < 0.4:
+        labels[:2] = ["Closest", "Next closest"]
+    return list(zip(labels, ranked))

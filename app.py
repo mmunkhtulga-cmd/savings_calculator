@@ -4,16 +4,13 @@ Flow: 4 question steps -> page 1 (your plan + top 3 picks) -> page 2 (analysis).
 """
 from __future__ import annotations
 
-from datetime import date
-
 import altair as alt
 import numpy as np
 import pandas as pd
 import streamlit as st
 
-from storage import GuestStore, MAX_GOALS, SqliteStore, user_key
 from engine import (
-    DEFAULT_RATES, PRODUCTS, choose_top3, eligibility, evaluate, fixed_path,
+    DEFAULT_RATES, PRODUCTS, choose_picks, eligibility, evaluate, fixed_path,
     history_stats, load_rates, load_series, monthly_needed, months_needed, required_return,
 )
 
@@ -57,7 +54,6 @@ button[data-testid="stBaseButton-primary"] p { color:#0B0B0D; }
 button[data-testid="stBaseButton-secondary"], div[data-testid="stButton"] button[kind="secondary"] { background:transparent; border:1px solid #2C2C33; color:#FFFFFF; }
 button[data-testid="stBaseButton-secondary"]:hover { border-color:#FFC629; color:#FFC629; }
 [data-testid="stCaptionContainer"] { color:#A9A9B3; }
-div[data-testid="stButton"] button:disabled { opacity:.4; cursor:not-allowed; }
 
 /* results */
 .hero { display:grid; grid-template-columns: 1.6fr 1fr; gap:18px; margin: 6px 0 22px 0; }
@@ -109,25 +105,6 @@ div[data-testid="stButton"] button:disabled { opacity:.4; cursor:not-allowed; }
 .report li { margin: 8px 0; line-height:1.5; color:#FFFFFF; max-width: 90ch; }
 .report li b { color:#FFC629; }
 .next { background:#16161A; border:1px solid #2C2C33; border-left:4px solid #FFC629; border-radius:2px; padding:14px 18px; margin: 26px 0 12px 0; color:#FFFFFF; }
-.gcard { background:#16161A; border:1px solid #2C2C33; border-radius:4px; padding:18px 18px 14px 18px; }
-.gcard .gtop { display:flex; justify-content:space-between; align-items:center; gap:8px; }
-.gcard .gtype { background:#2C2C33; color:#FFFFFF; border-radius:2px; padding:3px 9px; font-size:.82rem; font-weight:700; }
-.gcard .pill { border-radius:2px; padding:3px 9px; font-size:.82rem; font-weight:700; background:#FFC629; color:#0B0B0D; }
-.gcard .pill.behind { background:#FF8A3D; }
-.gcard h3 { margin:12px 0 4px 0; font-size:1.45rem; line-height:1.1; color:#FFFFFF; }
-.gcard .gmeta { color:#A9A9B3; font-size:.88rem; margin-bottom:14px; }
-.bar { height:22px; background:#0B0B0D; border:1px solid #2C2C33; border-radius:3px; overflow:hidden; position:relative; }
-.bar .fill { height:100%; background:#FFC629; }
-.bar .mark { position:absolute; top:-1px; bottom:-1px; width:3px; background:#FFFFFF; }
-.gcard .gnums { display:flex; justify-content:space-between; align-items:baseline; margin-top:10px; color:#A9A9B3; font-size:.92rem; }
-.gcard .gnums b { font-family:'Bricolage Grotesque','Segoe UI',system-ui,sans-serif; font-size:1.3rem; color:#FFFFFF; }
-.gcard .gnote { color:#A9A9B3; font-size:.85rem; margin-top:8px; line-height:1.4; }
-.gcard .gnote b { color:#FFFFFF; }
-.choice { background:#16161A; border:1px solid #2C2C33; border-radius:4px; padding:26px 26px 22px 26px; min-height:230px; }
-.choice.first { border:2px solid #FFC629; }
-.choice h3 { font-size:1.7rem; margin:0 0 8px 0; color:#FFFFFF; }
-.choice p { color:#A9A9B3; margin:0 0 12px 0; line-height:1.5; }
-.choice ul { margin:0; padding-left:1.1rem; color:#FFFFFF; line-height:1.7; }
 .foot { color:#A9A9B3; font-size:.85rem; margin-top: 30px; max-width: 80ch; }
 @media (max-width: 900px) { .cards { grid-template-columns: 1fr !important; } .hero { grid-template-columns: 1fr; } .fix { grid-template-columns: 1fr; } }
 </style>
@@ -183,43 +160,19 @@ GOAL_TIPS = {
     "Something else": "Whatever it is, the same rule applies: the sooner you need the money, the safer it should be.",
 }
 STEPS = ["Goal", "Time", "Amount", "Money type"]
-PAGES = ["Your plan", "Analysis", "My goals"]
+PAGES = ["Your plan", "Analysis"]
 
 DEFAULT_ANS = dict(
     goal_type="Electronics", goal_name="", years=3.0, goal=20_000_000, start=1_000_000,
-    income=2_000_000, monthly=450_000, bonds=True, money="need", adj=False,
+    income=2_000_000, monthly=450_000, bonds=True, money="need", adj=False, guide="savings",
 )
+GUIDES = {"savings": "Savings guide", "invest": "Investing guide"}
 
 if "ans" not in st.session_state:
     st.session_state.ans = dict(DEFAULT_ANS)
-    st.session_state.step = 0
+    st.session_state.step = 1
     st.session_state.rates_pct = {k: v * 100 for k, v in DEFAULT_RATES.items()}
 ans = st.session_state.ans
-
-
-def auth_configured() -> bool:
-    try:
-        return "auth" in st.secrets
-    except Exception:
-        return False
-
-
-AUTH_ON = auth_configured()
-
-
-def logged_in() -> bool:
-    return AUTH_ON and bool(getattr(st.user, "is_logged_in", False))
-
-
-def get_store():
-    """Signed in -> saved on the server. No Google login set up -> guest (this tab only).
-    Login is set up but nobody is signed in -> None (ask them to sign in)."""
-    if logged_in():
-        email = getattr(st.user, "email", None) or getattr(st.user, "sub", None) or "unknown"
-        return SqliteStore(user_key(str(email)))
-    if not AUTH_ON or st.session_state.get("mode") == "guest":
-        return GuestStore()
-    return None
 
 
 def go(step: int):
@@ -228,28 +181,12 @@ def go(step: int):
 
 
 # ------------------------------------------------------------------------ header
-def account_bar():
-    _, c_goals, c_acc = st.columns([5, 1.6, 2.6])
-    if c_goals.button("My goals", key="nav_goals"):
-        go(7)
-    if logged_in():
-        first = (getattr(st.user, "name", "") or "you").split(" ")[0]
-        c_acc.button(f"Sign out ({first})", key="nav_out", on_click=st.logout)
-    elif AUTH_ON:
-        c_acc.button("Sign in with Google", key="nav_in", type="primary", on_click=st.login)
-    else:
-        c_acc.caption("Guest mode: goals last until you close this tab")
-
-
 def header(step: int):
     st.markdown(
         '<div class="brand"><span class="logo">Steady</span>'
         '<span class="tag">Where could your money go? Real market history, plain English.</span></div>',
         unsafe_allow_html=True,
     )
-    if step == 0:
-        return
-    account_bar()
     labels, cur = (STEPS, step) if step <= 4 else (PAGES, step - 4)
     cells = []
     for i, label in enumerate(labels, start=1):
@@ -258,35 +195,13 @@ def header(step: int):
     st.markdown(f'<div class="steps">{"".join(cells)}</div>', unsafe_allow_html=True)
 
 
-# --------------------------------------------------------------------------- menu
-def page_start():
-    st.markdown('<div class="q-title" style="margin-top:28px;">How do you want to start?</div>'
-                '<div class="q-sub">You can plan a goal either way. An account just lets you keep your goals and track your progress.</div>',
-                unsafe_allow_html=True)
-    left, right = st.columns(2, gap="large")
-    with left:
-        st.markdown(
-            '<div class="choice"><h3>Continue as guest</h3>'
-            '<p>Jump straight in. No sign-up.</p>'
-            '<ul><li>Plan goals and see your top picks</li><li>Save goals while this tab stays open</li>'
-            '<li>Goals are gone when you close the tab</li></ul></div>', unsafe_allow_html=True)
-        if st.button("Continue as guest", key="start_guest"):
-            st.session_state.mode = "guest"
-            go(1)
-    with right:
-        st.markdown(
-            '<div class="choice first"><h3>Sign in with Google</h3>'
-            '<p>Your own account, no new password to remember.</p>'
-            '<ul><li>Everything in guest mode</li><li>Goals saved to your account</li>'
-            '<li>Track progress with a bar and come back any time</li></ul></div>', unsafe_allow_html=True)
-        st.button("Sign in with Google", key="start_google", type="primary", on_click=st.login, disabled=not AUTH_ON)
-        if not AUTH_ON:
-            st.caption("Google sign-in isn't set up on this server yet. See .streamlit/secrets.toml.example.")
-    st.markdown('<div class="foot">Steady is a learning tool, not financial advice. We only save your goals, and your email is stored as a scrambled code.</div>',
-                unsafe_allow_html=True)
-
-
 # ------------------------------------------------------------------------ wizard
+def guide_picker(key: str) -> str:
+    return st.radio("Which guide?", list(GUIDES), index=list(GUIDES).index(ans["guide"]), key=key,
+                    format_func=GUIDES.get, horizontal=True,
+                    captions=["Deposits, bonds, dollar savings", "Stocks, gold, balanced mix (3+ years)"])
+
+
 def step_goal():
     st.markdown('<div class="q-title">What are you saving for?</div>'
                 '<div class="q-sub">Pick the closest one. This helps us choose sensible defaults.</div>',
@@ -296,8 +211,9 @@ def step_goal():
     st.markdown(f'<div class="hint">{GOAL_TIPS[goal]}</div>', unsafe_allow_html=True)
     name = st.text_input("Give it a name (optional)", value=ans["goal_name"], key="w_name",
                          placeholder="e.g. New laptop for uni")
+    guide = guide_picker("w_guide")
     if st.button("Next", type="primary"):
-        ans.update(goal_type=goal, goal_name=name.strip())
+        ans.update(goal_type=goal, goal_name=name.strip(), guide=guide)
         go(2)
 
 
@@ -371,8 +287,8 @@ def step_money():
                 '<div class="q-sub">This decides how much risk is okay.</div>', unsafe_allow_html=True)
     options = ["I need it by the deadline", "Spare money I can leave alone"]
     captions = [
-        "It has a job to do on a set date (tuition, a purchase). We keep risk low.",
-        "If it dips for a while, you won't panic or need to pull it out. We can include growth options.",
+        "It has a job to do on a set date (tuition, a purchase). Losses would hurt your plan.",
+        "If it dips for a while, you won't panic or need to pull it out.",
     ]
     idx = 0 if ans["money"] == "need" else 1
     choice = st.radio("Money type", options, index=idx, captions=captions, key="w_money", label_visibility="collapsed")
@@ -401,10 +317,10 @@ def compute() -> dict:
     best_safe = max(safe_rates)
     outs = []
     for p in PRODUCTS:
-        ok, _why = eligibility(p, years, ans["money"], ans["bonds"])
+        ok, _why = eligibility(p, years, ans["money"], ans["bonds"], ans["guide"])
         if ok:
             outs.append(evaluate(p, goal_eff, start, monthly, months, rates, S))
-    top = choose_top3(outs, ans["money"], years)
+    top = choose_picks(outs, ans["guide"])
     low = float(load_rates()["mnt"]["2016":].min()) / 100
     low_final = fixed_path(start, monthly, low, months)[-1]
     return dict(low=low, low_final=low_final, S=S, years=years, months=months, goal=goal, start=start, monthly=monthly, rates=rates,
@@ -467,6 +383,7 @@ def card_html(role: str, o, first: bool, years: float, infl: float, extra: str =
 
 
 def page_plan():
+    ans["guide"] = guide_picker("r_guide")
     c_toggle = st.container()
     with c_toggle:
         ans["adj"] = st.toggle("Plan for prices going up", value=bool(ans["adj"]), key="r_adj",
@@ -492,7 +409,7 @@ def page_plan():
         need_txt = pct(need)
     elif need <= best_safe + 0.08:
         head = f"Your money needs to grow about {pct(need)} a year."
-        sub = "Safe options fall a bit short. You'd need some stocks and a fair amount of luck, or a small change to the plan."
+        sub = "Safe options fall a bit short. The Investing guide shows riskier options, or you can make a small change to the plan."
         need_txt = pct(need)
     else:
         head = f"Your money needs to grow about {pct(need)} a year."
@@ -508,8 +425,21 @@ def page_plan():
         f'{box(need_txt, "Yearly growth needed")}'
         f'</div></div>', unsafe_allow_html=True)
 
+    invest = ans["guide"] == "invest"
+    if invest and not top:
+        st.warning("Investing options need at least 3 years. For this deadline, use the Savings guide.")
+    elif invest:
+        safe = fixed_path(c["start"], monthly, c["rates"]["term"], c["months"])[-1]
+        note = (f"For comparison, a term deposit at {pct(c['rates']['term'], 1)} would give about {mnt(safe)} "
+                "if that rate holds. Investments can end well below that.")
+        if ans["money"] == "need":
+            st.warning("You need this money by a set date, and these options can be down when that date comes. "
+                       "Check each bad case. " + note)
+        else:
+            st.info(note)
+
     reached = any(o.chance >= 0.4 for _, o in top)
-    if not reached:
+    if top and not reached:
         more_month = monthly_needed(goal_eff, c["start"], best_safe, c["months"])
         m_needed = months_needed(goal_eff, c["start"], monthly, best_safe)
         reachable = fixed_path(c["start"], monthly, best_safe, c["months"])[-1]
@@ -521,49 +451,24 @@ def page_plan():
                     f'{box(mnt(reachable), "Or aim for this amount by your deadline")}'
                     f'</div>', unsafe_allow_html=True)
 
-    sub_t = ("Ordered by the least risk that still gets you there." if ans["money"] == "need" or years < 3
-             else "One safe, one balanced, one growth pick, so you can see the trade-off.")
-    st.markdown(f'<div class="sec">{"Your top picks" if reached else "The closest options"}</div>'
-                f'<div class="sec-sub">{sub_t}</div>', unsafe_allow_html=True)
+    sub_t = ("All investing options, lower risk first." if invest
+             else "Ordered by the least risk that still gets you there.")
+    if top:
+        st.markdown(f'<div class="sec">{"Your options" if invest else "Your top picks" if reached else "The closest options"}</div>'
+                    f'<div class="sec-sub">{sub_t}</div>', unsafe_allow_html=True)
     if top:
         extra = (f" If bank rates fall to {pct(c['low'], 1)} (the lowest since 2016), you'd end near {mnt(c['low_final'])}."
                  if c["low"] < c["rates"]["term"] else "")
         cards = "".join(card_html(role, o, i == 0, years, c["infl"], extra) for i, (role, o) in enumerate(top))
-        st.markdown(f'<div class="cards" style="grid-template-columns: repeat({len(top)}, 1fr);">{cards}</div>',
+        st.markdown(f'<div class="cards" style="grid-template-columns: repeat({2 if len(top) == 4 else len(top)}, 1fr);">{cards}</div>',
                     unsafe_allow_html=True)
-        if len(top) < 3:
-            st.caption("Fewer than three options are shown because the rest are too risky for this time frame or money type.")
-
-    if top:
-        st.markdown('<div class="sec">Save this goal</div>'
-                    '<div class="sec-sub">Keep it in your goal list and track your progress as you save.</div>', unsafe_allow_html=True)
-        store = get_store()
-        if store is None:
-            st.markdown('<div class="hint">Sign in with Google to save goals to your own account.</div>', unsafe_allow_html=True)
-            st.button("Sign in with Google", key="save_login", type="primary", on_click=st.login)
-        else:
-            names = [o.product.name for _, o in top]
-            s1, s2, _ = st.columns([2.2, 1.6, 4])
-            chosen_name = s1.selectbox("Which pick are you going with?", names, key="save_pick")
-            s2.write("")
-            s2.write("")
-            if s2.button("Save to my goals", type="primary", key="save_goal"):
-                o = next(o for _, o in top if o.product.name == chosen_name)
-                try:
-                    store.add(dict(
-                        name=label, goal_type=ans["goal_type"], target=float(goal_eff), goal_input=float(c["goal"]),
-                        adj=int(bool(ans["adj"])), start=float(c["start"]), monthly=float(monthly), years=float(years),
-                        money=ans["money"], product_key=o.product.key, product_name=o.product.name,
-                        balance=float(c["start"]),
-                    ))
-                    go(7)
-                except ValueError as err:
-                    st.warning(str(err))
+        if len(top) < 3 and not invest:
+            st.caption("Fewer than three options are shown because the rest don't fit this time frame or you switched them off.")
 
     st.markdown('<div class="next">Next: see how each pick could grow, the numbers behind it, and the data it is built on.</div>',
                 unsafe_allow_html=True)
     b1, b2, b3, _ = st.columns([2, 1.8, 1.3, 4])
-    if b1.button("See the full analysis", type="primary"):
+    if b1.button("See the full analysis", type="primary", disabled=not top):
         go(6)
     if b2.button("Change my answers"):
         go(1)
@@ -675,7 +580,7 @@ def page_analysis():
         o = top[0][1]
         verdict = (f"would end near {mnt(o.final_typ)}" if o.product.kind == "fixed"
                    else f"typically ends near {mnt(o.final_typ)} (bad case {mnt(o.final_bad)})")
-        bullets.append(f"<b>Best fit:</b> {o.product.name} {verdict}.")
+        bullets.append(f"<b>{top[0][0]}:</b> {o.product.name} {verdict}.")
     bullets.append(f"<b>Reality check:</b> prices are rising about {pct(infl, 1)} a year in this model. "
                    f"{mnt(c['goal'])} of stuff today would cost about {mnt(c['goal'] * (1 + infl) ** years)} in {when_label(years)}. "
                    f"{'Your goal is already adjusted for this.' if ans['adj'] else 'Turn on “Plan for prices going up” on your plan page to include this.'}")
@@ -693,7 +598,7 @@ def page_analysis():
             for p in PRODUCTS:
                 if p.key in shown:
                     continue
-                ok, why = eligibility(p, years, ans["money"], ans["bonds"])
+                ok, why = eligibility(p, years, ans["money"], ans["bonds"], ans["guide"])
                 lines.append(f"**{p.name}:** {why}")
             st.markdown("\n\n".join(lines) if lines else "Every option is shown in the table above.")
 
@@ -768,113 +673,10 @@ def page_analysis():
         go(1)
 
 
-# ------------------------------------------------------------------------- page 3
-def add_months(d: date, n: int) -> date:
-    return (pd.Timestamp(d) + pd.DateOffset(months=n)).date()
-
-
-def goal_progress(g: dict, S, rates: dict) -> dict:
-    """Where the saver is against the plan today."""
-    months = int(round(g["years"] * 12))
-    created = date.fromisoformat(g["created_at"])
-    today = date.today()
-    elapsed = max(0, min(months, (today.year - created.year) * 12 + today.month - created.month))
-    product = next(p for p in PRODUCTS if p.key == g["product_key"])
-    o = evaluate(product, g["target"], g["start"], g["monthly"], months, rates, S)
-    expected = float(o.path_typ[elapsed])
-    balance, target = float(g["balance"]), float(g["target"])
-    left = months - elapsed
-    if balance >= target:
-        label, behind = "Goal reached", False
-    elif elapsed >= months:
-        label, behind = "Deadline passed", True
-    elif balance >= expected:
-        label, behind = "Ahead of plan", False
-    elif balance >= 0.95 * expected:
-        label, behind = "On track", False
-    else:
-        label, behind = f"Behind by {mnt(expected - balance)}", True
-    return dict(pct=min(1.0, balance / target) if target else 0.0, expected=expected, label=label, behind=behind,
-                left=left, deadline=add_months(created, months), exp_pct=min(1.0, expected / target) if target else 0.0)
-
-
-def page_goals():
-    S = get_series()
-    rates = {k: v / 100 for k, v in st.session_state.rates_pct.items()}
-    best_safe = max(rates["term"], rates["bonds"])
-    st.markdown('<div class="q-title">My goals</div>'
-                '<div class="q-sub">Update your balance whenever you like. The white marker shows where your plan says you should be today.</div>',
-                unsafe_allow_html=True)
-    store = get_store()
-    if store is None:
-        st.markdown('<div class="hint">Sign in with Google to see and save your goals.</div>', unsafe_allow_html=True)
-        st.button("Sign in with Google", key="goals_login", type="primary", on_click=st.login)
-        return
-    if not store.persistent:
-        st.markdown('<div class="hint">Guest mode: Google login isn\'t set up on this server, so these goals disappear when you close the tab.</div>',
-                    unsafe_allow_html=True)
-    goals = store.list()
-    if not goals:
-        st.markdown('<div class="hint">No goals yet. Plan one, then press "Save to my goals" on the plan page.</div>', unsafe_allow_html=True)
-    cols = st.columns(2)
-    for i, g in enumerate(goals):
-        pr = goal_progress(g, S, rates)
-        with cols[i % 2]:
-            catch = ""
-            if pr["label"] not in ("Goal reached",) and pr["left"] > 0:
-                need_m = monthly_needed(g["target"], g["balance"], best_safe, pr["left"])
-                catch = (f"To still hit it, save about <b>{mnt(need_m)}</b> a month at a safe {pct(best_safe, 1)}.")
-            st.markdown(
-                f'<div class="gcard"><div class="gtop"><span class="gtype">{g["goal_type"]}</span>'
-                f'<span class="pill {"behind" if pr["behind"] else ""}">{pr["label"]}</span></div>'
-                f'<h3>{g["name"]}</h3>'
-                f'<div class="gmeta">Plan: {g["product_name"]}, deadline {pr["deadline"]:%d %b %Y}'
-                f'{" (" + when_label(pr["left"] / 12) + " left)" if pr["left"] > 0 else ""}</div>'
-                f'<div class="bar"><div class="fill" style="width:{pr["pct"] * 100:.1f}%"></div>'
-                f'<div class="mark" style="left:{pr["exp_pct"] * 100:.1f}%"></div></div>'
-                f'<div class="gnums"><span><b>{mnt(g["balance"])}</b> of {mnt(g["target"])}</span><span>{pr["pct"] * 100:.0f}%</span></div>'
-                f'<div class="gnote">Your plan says about <b>{mnt(pr["expected"])}</b> by today. Last updated {g["updated_at"]}. {catch}</div></div>',
-                unsafe_allow_html=True)
-            u1, u2, u3 = st.columns([2.4, 1.2, 1.2])
-            new_bal = u1.number_input("My balance now (₮)", 0, 5_000_000_000, int(g["balance"]), 50_000, format="%d", key=f"bal_{g['id']}")
-            u1.caption(f"= {mnt(new_bal)}")
-            u2.write("")
-            u2.write("")
-            if u2.button("Update", key=f"upd_{g['id']}"):
-                store.set_balance(g["id"], new_bal)
-                st.rerun()
-            u3.write("")
-            u3.write("")
-            with u3.popover("Delete"):
-                st.write("Delete this goal?")
-                if st.button("Yes, delete", key=f"del_{g['id']}"):
-                    store.delete(g["id"])
-                    st.rerun()
-            st.write("")
-
-    b1, b2, _ = st.columns([2, 2, 4])
-    if b1.button("Plan a new goal", type="primary", key="new_goal"):
-        st.session_state.ans = dict(DEFAULT_ANS)
-        go(1)
-    if goals:
-        with b2.popover("Delete all my goals"):
-            st.write("This removes every saved goal and can't be undone.")
-            if st.button("Yes, delete everything", key="del_all"):
-                store.delete_all()
-                st.rerun()
-    st.markdown(f'<div class="foot">You can keep up to {MAX_GOALS} goals. Only your goals are saved, '
-                'not your name, and your email is stored as a scrambled code. Progress compares your balance with the typical outcome of the pick you chose, '
-                'so it is a guide, not a promise.</div>', unsafe_allow_html=True)
-
-
 # -------------------------------------------------------------------------- main
-if st.session_state.step == 0 and logged_in():
-    st.session_state.step = 1
 step = st.session_state.step
 header(step)
-if step == 0:
-    page_start()
-elif step == 1:
+if step == 1:
     step_goal()
 elif step == 2:
     step_time()
@@ -884,7 +686,5 @@ elif step == 4:
     step_money()
 elif step == 5:
     page_plan()
-elif step == 6:
-    page_analysis()
 else:
-    page_goals()
+    page_analysis()
